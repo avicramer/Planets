@@ -1,0 +1,1201 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Planet Orbit — Terrain Editor</title>
+<style>
+* { margin: 0; padding: 0; box-sizing: border-box; }
+body { background: #000; overflow: hidden; display: flex; height: 100vh; font-family: Arial, sans-serif; }
+#canvas { display: block; cursor: grab; }
+#canvas.dragging { cursor: grabbing; }
+#panel {
+    width: 160px; min-width: 160px; background: #0d0d1e; display: flex; flex-direction: column;
+    padding: 6px 10px; overflow-y: auto; user-select: none;
+}
+#panel h3 { color: #ccc; text-align: center; font-size: 14px; margin-bottom: 8px; }
+.swatch-row { display: flex; align-items: center; padding: 3px 0; cursor: pointer; border: 2px solid transparent; border-radius: 4px; margin-bottom: 2px; }
+.swatch-row.selected { background: #333355; border-color: #66a; }
+.swatch-row:hover { background: #2a2a44; }
+.swatch { width: 20px; height: 20px; border: 1px solid #555; margin-right: 8px; flex-shrink: 0; }
+.swatch-label { color: #bbb; font-size: 12px; }
+.btn {
+    background: #222244; color: #ccc; border: none; padding: 6px 0; font-size: 12px;
+    cursor: pointer; border-radius: 3px; margin-bottom: 4px; width: 100%;
+}
+.btn:hover { background: #333366; }
+#dropdown-btn { position: relative; }
+#dropdown-menu {
+    display: none; position: absolute; left: 0; right: 0; z-index: 10;
+    background: #28284b; border: 1px solid #5058a0;
+}
+#dropdown-menu.open { display: block; }
+#dropdown-menu div { padding: 6px 10px; color: #ccc; font-size: 12px; cursor: pointer; }
+#dropdown-menu div:hover { background: #333366; }
+.spacer { flex: 1; }
+#file-input { display: none; }
+</style>
+</head>
+<body>
+<canvas id="canvas"></canvas>
+<div id="panel">
+    <h3>Terrain</h3>
+    <div id="swatches"></div>
+    <div class="spacer"></div>
+    <div style="position:relative;">
+        <button class="btn" id="dropdown-btn">Terran &#x25BC;</button>
+        <div id="dropdown-menu"></div>
+    </div>
+    <button class="btn" id="btn-model">Model Earth</button>
+    <button class="btn" id="btn-random">Generate Random</button>
+    <button class="btn" id="btn-save">Save Planet</button>
+    <button class="btn" id="btn-load">Load Planet</button>
+    <input type="file" id="file-input" accept=".pl">
+</div>
+
+<script>
+"use strict";
+
+// ── layout constants ────────────────────────────────────────────────────────
+const PANEL_W = 160;
+const FOV = 400;
+const NUM_STARS = 400;
+const PLANET_BASE_R = 130;
+
+const canvas = document.getElementById('canvas');
+const ctx = canvas.getContext('2d');
+let CANVAS_W, CANVAS_H;
+let needsRedraw = true;
+
+function resizeCanvas() {
+    CANVAS_W = window.innerWidth - PANEL_W;
+    CANVAS_H = window.innerHeight;
+    canvas.width = CANVAS_W;
+    canvas.height = CANVAS_H;
+    needsRedraw = true;
+}
+resizeCanvas();
+window.addEventListener('resize', resizeCanvas);
+
+// ── terrain types ───────────────────────────────────────────────────────────
+const EARTH_TERRAINS = [
+    {name:'Deep Ocean',    base:[18,60,160],   render:'flat'},
+    {name:'Shallow Coast', base:[32,100,180],  render:'flat'},
+    {name:'Forest',        base:[55,110,42],   render:'flat'},
+    {name:'Tundra',        base:[110,130,75],  render:'flat'},
+    {name:'Polar Ice',     base:[220,230,245], render:'flat'},
+    {name:'Desert',        base:[194,170,90],  render:'flat'},
+    {name:'Mountain',      base:[130,130,135], render:'mountain_peak'},
+    {name:'Atoll',         base:[32,100,180],  render:'atoll_stripe'},
+];
+const EARTH_ELEVATION = [1.0, 1.0, 1.01, 1.005, 1.005, 1.01, 1.0, 1.0];
+
+const MARS_TERRAINS = [
+    {name:'Lowland Basin',     base:[100,60,40],   render:'flat'},
+    {name:'Highland',          base:[180,140,90],  render:'flat'},
+    {name:'Volcanic',          base:[80,70,65],    render:'mountain_peak'},
+    {name:'Canyon',            base:[120,50,30],   render:'flat'},
+    {name:'Polar Ice',         base:[220,230,245], render:'flat'},
+    {name:'Dust Sea',          base:[200,170,110], render:'flat'},
+    {name:'Impact Crater',     base:[140,90,55],   render:'flat'},
+    {name:'Iron Oxide Desert', base:[185,100,55],  render:'flat'},
+];
+const MARS_ELEVATION = [1.0, 1.005, 1.02, 0.99, 1.005, 1.0, 0.99, 1.005];
+
+let planetType = "terran";
+let TERRAINS = EARTH_TERRAINS.map(t => ({...t, base:[...t.base]}));
+let TERRAIN_ELEVATION = [...EARTH_ELEVATION];
+let selectedTerrain = 0;
+
+// ── helpers ─────────────────────────────────────────────────────────────────
+function normalize(v) {
+    const l = Math.sqrt(v[0]*v[0] + v[1]*v[1] + v[2]*v[2]);
+    return [v[0]/l, v[1]/l, v[2]/l];
+}
+
+function azElTo3d(azDeg, elDeg, r=500) {
+    const az = azDeg * Math.PI / 180;
+    const el = elDeg * Math.PI / 180;
+    return [r*Math.sin(az)*Math.cos(el), r*Math.sin(el), r*Math.cos(az)*Math.cos(el)];
+}
+
+function hexToRgb(h) {
+    h = h.replace('#','');
+    return [parseInt(h.substr(0,2),16), parseInt(h.substr(2,2),16), parseInt(h.substr(4,2),16)];
+}
+
+// ── constellations ──────────────────────────────────────────────────────────
+const BIG_DIPPER = {
+    stars: {
+        megrez: azElTo3d(-44,11), dubhe: azElTo3d(-37,11),
+        merak: azElTo3d(-37,6), phecda: azElTo3d(-44,6),
+        alioth: azElTo3d(-48,13), mizar: azElTo3d(-52,16),
+        alkaid: azElTo3d(-57,19),
+    },
+    lines: [['megrez','dubhe'],['dubhe','merak'],['merak','phecda'],
+            ['phecda','megrez'],['megrez','alioth'],['alioth','mizar'],['mizar','alkaid']],
+    color: '#88aaff', label: ['Big Dipper', azElTo3d(-47,3)],
+};
+const ORION = {
+    stars: {
+        meissa: azElTo3d(23,15), betelgeuse: azElTo3d(18,8),
+        bellatrix: azElTo3d(28,8), alnitak: azElTo3d(20,2),
+        alnilam: azElTo3d(23,2), mintaka: azElTo3d(26,2),
+        saiph: azElTo3d(20,-6), rigel: azElTo3d(27,-6),
+    },
+    lines: [['meissa','betelgeuse'],['meissa','bellatrix'],['betelgeuse','bellatrix'],
+            ['betelgeuse','alnitak'],['bellatrix','mintaka'],['alnitak','alnilam'],
+            ['alnilam','mintaka'],['alnitak','saiph'],['mintaka','rigel']],
+    color: '#ffdd88', label: ['Orion', azElTo3d(23,-10)],
+};
+const CASSIOPEIA = {
+    stars: {
+        caph: azElTo3d(-6,47), schedar: azElTo3d(-3,43),
+        gamma: azElTo3d(0,47), ruchbah: azElTo3d(3,43),
+        segin: azElTo3d(6,47),
+    },
+    lines: [['caph','schedar'],['schedar','gamma'],['gamma','ruchbah'],['ruchbah','segin']],
+    color: '#cc99ff', label: ['Cassiopeia', azElTo3d(0,40)],
+};
+const SOUTHERN_CROSS = {
+    stars: {
+        gacrux: azElTo3d(20,-24), acrux: azElTo3d(20,-35),
+        mimosa: azElTo3d(14,-29), delta: azElTo3d(26,-29),
+    },
+    lines: [['gacrux','acrux'],['mimosa','delta']],
+    color: '#aaffcc', label: ['Southern Cross', azElTo3d(20,-41)],
+};
+const CONSTELLATIONS = [BIG_DIPPER, ORION, CASSIOPEIA, SOUTHERN_CROSS];
+const POLARIS = azElTo3d(-5, 72);
+
+for (const con of CONSTELLATIONS) {
+    con.colorRgb = hexToRgb(con.color);
+}
+
+// ── milky way ───────────────────────────────────────────────────────────────
+const MW_PATH = [[-20,68],[-10,57],[0,46],[8,33],[15,18],[22,4],[29,-10]];
+const milkyWayStars = [];
+function gaussRandom() {
+    // Box-Muller transform
+    let u = 0, v = 0;
+    while (u === 0) u = Math.random();
+    while (v === 0) v = Math.random();
+    return Math.sqrt(-2.0 * Math.log(u)) * Math.cos(2.0 * Math.PI * v);
+}
+for (let k = 0; k < 800; k++) {
+    const i = Math.floor(Math.random() * (MW_PATH.length - 1));
+    const t = Math.random();
+    const [az1, el1] = MW_PATH[i];
+    const [az2, el2] = MW_PATH[i+1];
+    const az = az1 + t*(az2-az1) + gaussRandom()*5;
+    const el = el1 + t*(el2-el1) + gaussRandom()*5;
+    milkyWayStars.push(azElTo3d(az, el, 480 + Math.random()*40));
+}
+
+// ── background stars ────────────────────────────────────────────────────────
+const bgStars = [];
+for (let k = 0; k < NUM_STARS; k++) {
+    const theta = Math.random() * 2 * Math.PI;
+    const phi = Math.random() * Math.PI;
+    const r = 200 + Math.random() * 400;
+    bgStars.push([
+        r*Math.sin(phi)*Math.cos(theta),
+        r*Math.sin(phi)*Math.sin(theta),
+        r*Math.cos(phi),
+        [1,1,1,1,2,2,3][Math.floor(Math.random()*7)]
+    ]);
+}
+
+// ── geodesic planet geometry ────────────────────────────────────────────────
+const PHI = (1 + Math.sqrt(5)) / 2;
+const ICOSA_V = [
+    [-1,PHI,0],[1,PHI,0],[-1,-PHI,0],[1,-PHI,0],
+    [0,-1,PHI],[0,1,PHI],[0,-1,-PHI],[0,1,-PHI],
+    [PHI,0,-1],[PHI,0,1],[-PHI,0,-1],[-PHI,0,1],
+].map(normalize);
+const ICOSA_F = [
+    [0,11,5],[0,5,1],[0,1,7],[0,7,10],[0,10,11],
+    [1,5,9],[5,11,4],[11,10,2],[10,7,6],[7,1,8],
+    [3,9,4],[3,4,2],[3,2,6],[3,6,8],[3,8,9],
+    [4,9,5],[2,4,11],[6,2,10],[8,6,7],[9,8,1],
+];
+
+function subdivideOnce(verts, faces) {
+    verts = verts.map(v => [...v]);
+    const cache = {};
+    const newFaces = [];
+    function mid(i, j) {
+        const key = i < j ? i+','+j : j+','+i;
+        if (!(key in cache)) {
+            const m = normalize([(verts[i][0]+verts[j][0])/2,
+                                  (verts[i][1]+verts[j][1])/2,
+                                  (verts[i][2]+verts[j][2])/2]);
+            cache[key] = verts.length;
+            verts.push(m);
+        }
+        return cache[key];
+    }
+    for (const [a,b,c] of faces) {
+        const ab = mid(a,b), bc = mid(b,c), ca = mid(c,a);
+        newFaces.push([a,ab,ca],[ab,b,bc],[ca,bc,c],[ab,bc,ca]);
+    }
+    return [verts, newFaces];
+}
+
+function buildDual(verts, faces) {
+    const v2f = new Array(verts.length);
+    for (let i = 0; i < verts.length; i++) v2f[i] = [];
+    for (let fi = 0; fi < faces.length; fi++) {
+        const [a,b,c] = faces[fi];
+        v2f[a].push(fi); v2f[b].push(fi); v2f[c].push(fi);
+    }
+    const centroids = faces.map(([a,b,c]) => normalize([
+        (verts[a][0]+verts[b][0]+verts[c][0])/3,
+        (verts[a][1]+verts[b][1]+verts[c][1])/3,
+        (verts[a][2]+verts[b][2]+verts[c][2])/3
+    ]));
+
+    const tiles = [];
+    for (let vi = 0; vi < verts.length; vi++) {
+        const surr = v2f[vi];
+        if (surr.length < 3) continue;
+        const [nx,ny,nz] = verts[vi];
+        const ref = Math.abs(nx) < 0.9 ? [1,0,0] : [0,1,0];
+        let ux = ny*ref[2]-nz*ref[1], uy = nz*ref[0]-nx*ref[2], uz = nx*ref[1]-ny*ref[0];
+        const ul = Math.sqrt(ux*ux+uy*uy+uz*uz);
+        ux/=ul; uy/=ul; uz/=ul;
+        const vx = ny*uz-nz*uy, vy = nz*ux-nx*uz, vz = nx*uy-ny*ux;
+
+        const tileVerts = surr.map(fi => centroids[fi]).sort((a,b) => {
+            const da = [a[0]-nx,a[1]-ny,a[2]-nz];
+            const db = [b[0]-nx,b[1]-ny,b[2]-nz];
+            const angA = Math.atan2(da[0]*vx+da[1]*vy+da[2]*vz, da[0]*ux+da[1]*uy+da[2]*uz);
+            const angB = Math.atan2(db[0]*vx+db[1]*vy+db[2]*vz, db[0]*ux+db[1]*uy+db[2]*uz);
+            return angA - angB;
+        });
+        tiles.push({normal:[nx,ny,nz], verts:tileVerts});
+    }
+    return tiles;
+}
+
+function buildPlanet(subdivisions) {
+    let verts = ICOSA_V.map(v => [...v]);
+    let faces = ICOSA_F.map(f => [...f]);
+    for (let s = 0; s < subdivisions; s++) {
+        [verts, faces] = subdivideOnce(verts, faces);
+    }
+    return buildDual(verts, faces);
+}
+
+let planetTiles = buildPlanet(5);
+
+// ── tile color system ───────────────────────────────────────────────────────
+const LIGHT = normalize([0.6, 0.8, 0.3]);
+
+function hash01(nx, ny, nz, seed=0) {
+    return ((Math.sin(nx*127.1 + ny*311.7 + nz*74.7 + seed) * 43758.5453) % 1.0 + 1.0) % 1.0;
+}
+
+const noise = {p1: 0.8, p2: -0.5, p3: 1.3, seed: 0.0};
+
+function initialTerrain(normal) {
+    const [nx,ny,nz] = normal;
+    const lat = Math.asin(Math.max(-1, Math.min(1, ny)));
+    const lon = Math.atan2(nz, nx);
+    const v = (Math.sin(lon*3.1+noise.p1)*Math.cos(lat*4.5) +
+               Math.sin(lat*6.2+noise.p2)*Math.cos(lon*2.8+noise.p3)) * 0.5 + 0.5;
+    if (lat < -1.1) return 4;
+    if (lat > 1.26) return 4;
+    if (v > 0.53) {
+        const a = hash01(nx, ny, nz, noise.seed + 99);
+        if (a < 0.035 && Math.abs(lat) < 0.9) return 7;
+        return 0;
+    }
+    if (v > 0.35) return 1;
+    if (lat < -0.9) return 3;
+    if (lat > 1.05) return 3;
+    const h = hash01(nx, ny, nz, noise.seed);
+    if (h < 0.07 && Math.abs(lat) < 0.7) return 5;
+    if (h > 0.98) return 6;
+    return 2;
+}
+
+function initialMarsTerrain(normal) {
+    const [nx,ny,nz] = normal;
+    const lat = Math.asin(Math.max(-1, Math.min(1, ny)));
+    const lon = Math.atan2(nz, nx);
+    if (lat < -1.2) return 4;
+    if (lat > 1.3) return 4;
+    const v = (Math.sin(lon*2.7+noise.p1)*Math.cos(lat*3.8) +
+               Math.sin(lat*5.1+noise.p2)*Math.cos(lon*2.2+noise.p3)) * 0.5 + 0.5;
+    const h = hash01(nx, ny, nz, noise.seed);
+    if (lat > 0.2) {
+        if (v > 0.75) return 5;
+        if (h < 0.04) return 6;
+        if (h > 0.97) return 2;
+        if (h < 0.12) return 7;
+        return 0;
+    } else {
+        if (v > 0.8) return 5;
+        if (h < 0.05) return 6;
+        if (h > 0.98) return 2;
+        if (h < 0.15) return 7;
+        if (v < 0.15) return 3;
+        return 1;
+    }
+}
+
+function computeTileColor(tileIdx) {
+    const [nx,ny,nz] = planetTiles[tileIdx].normal;
+    const dotNL = nx*LIGHT[0] + ny*LIGHT[1] + nz*LIGHT[2];
+    const diffuse = Math.max(0.35, dotNL);
+    const terrainIdx = tileTerrain[tileIdx];
+    const base = TERRAINS[terrainIdx].base;
+    let r = base[0]*diffuse, g = base[1]*diffuse, b = base[2]*diffuse;
+    if ((terrainIdx === 0 || terrainIdx === 1 || terrainIdx === 7) && dotNL > 0) {
+        let hx = LIGHT[0], hy = LIGHT[1], hz = LIGHT[2] + 1.0;
+        const hl = Math.sqrt(hx*hx + hy*hy + hz*hz);
+        hx/=hl; hy/=hl; hz/=hl;
+        const spec = Math.pow(Math.max(0, nx*hx + ny*hy + nz*hz), 40);
+        const ss = 120 * spec;
+        r += ss; g += ss; b += ss;
+    }
+    const fill = [Math.min(255,r|0), Math.min(255,g|0), Math.min(255,b|0)];
+    const outline = [(fill[0]*0.6)|0, (fill[1]*0.6)|0, (fill[2]*0.6)|0];
+    return {fill, outline, diffuse};
+}
+
+let tileTerrain = planetTiles.map(t => initialTerrain(t.normal));
+let tileColors = tileTerrain.map((_, i) => computeTileColor(i));
+
+// ── per-vertex elevation ────────────────────────────────────────────────────
+function buildVertexMap() {
+    const vmap = {};
+    for (let ti = 0; ti < planetTiles.length; ti++) {
+        for (let vi = 0; vi < planetTiles[ti].verts.length; vi++) {
+            const v = planetTiles[ti].verts[vi];
+            const key = v[0].toFixed(6)+','+v[1].toFixed(6)+','+v[2].toFixed(6);
+            if (!vmap[key]) vmap[key] = [];
+            vmap[key].push([ti, vi]);
+        }
+    }
+    return vmap;
+}
+
+let vertexMap = buildVertexMap();
+let tileVertElev = planetTiles.map(t => new Array(t.verts.length).fill(1.0));
+
+function recomputeVertexElevations() {
+    for (const key in vertexMap) {
+        const shares = vertexMap[key];
+        let avg = 0;
+        for (const [ti] of shares) avg += TERRAIN_ELEVATION[tileTerrain[ti]];
+        avg /= shares.length;
+        for (const [ti, vi] of shares) tileVertElev[ti][vi] = avg;
+    }
+}
+recomputeVertexElevations();
+
+// ── planet type switching ───────────────────────────────────────────────────
+function switchPlanetType(newType) {
+    planetType = newType;
+    selectedTerrain = 0;
+    const src = newType === "martian" ? MARS_TERRAINS : EARTH_TERRAINS;
+    const elSrc = newType === "martian" ? MARS_ELEVATION : EARTH_ELEVATION;
+    TERRAINS = src.map(t => ({...t, base:[...t.base]}));
+    for (let i = 0; i < elSrc.length; i++) TERRAIN_ELEVATION[i] = elSrc[i];
+    const subdivisions = newType === "martian" ? 4 : 5;
+    planetTiles = buildPlanet(subdivisions);
+    const n = planetTiles.length;
+    tileTerrain = new Array(n).fill(0);
+    tileColors = new Array(n).fill({fill:[0,0,0], outline:[0,0,0], diffuse:0.35});
+    tileVertElev = planetTiles.map(t => new Array(t.verts.length).fill(1.0));
+    vertexMap = buildVertexMap();
+    loadModelPlanet();
+    buildSwatches();
+    updateButtons();
+}
+
+// ── camera state ────────────────────────────────────────────────────────────
+let yaw = 0, pitch = 0, zoom = 1.0;
+
+// ── rendering ───────────────────────────────────────────────────────────────
+const FOREST_BASE = EARTH_TERRAINS[2].base;
+
+function rotate(x, y, z, yaw, pitch) {
+    const x1 = x*Math.cos(yaw) + z*Math.sin(yaw);
+    const z1 = -x*Math.sin(yaw) + z*Math.cos(yaw);
+    const y2 = y*Math.cos(pitch) - z1*Math.sin(pitch);
+    const z2 = y*Math.sin(pitch) + z1*Math.cos(pitch);
+    return [x1, y2, z2];
+}
+
+function project(x, y, z) {
+    if (z <= 0) return null;
+    return [(x*FOV/z + CANVAS_W/2)|0, (-y*FOV/z + CANVAS_H/2)|0];
+}
+
+function rgbStr(c) { return `rgb(${c[0]},${c[1]},${c[2]})`; }
+
+function clipStripeToPolygon(pts, spacing) {
+    const sums = pts.map(p => p[0]+p[1]);
+    const lo = Math.min(...sums), hi = Math.max(...sums);
+    let start = Math.floor(lo/spacing)*spacing;
+    const segments = [];
+    const n = pts.length;
+    for (let k = start; k <= hi; k += spacing) {
+        const hits = [];
+        for (let i = 0; i < n; i++) {
+            const [x1,y1] = pts[i];
+            const [x2,y2] = pts[(i+1)%n];
+            const s1 = x1+y1-k, s2 = x2+y2-k;
+            if (s1 === s2) continue;
+            if ((s1 > 0) !== (s2 > 0) || s1 === 0 || s2 === 0) {
+                const t = s1/(s1-s2);
+                if (t >= 0 && t <= 1) {
+                    hits.push([(x1+t*(x2-x1))|0, (y1+t*(y2-y1))|0]);
+                }
+            }
+        }
+        if (hits.length >= 2) segments.push([hits[0], hits[1]]);
+    }
+    return segments;
+}
+
+function drawMountainPeaks(pts, fill, diffuse) {
+    const n = pts.length;
+    let cx_t = 0, cy_t = 0;
+    for (const p of pts) { cx_t += p[0]; cy_t += p[1]; }
+    cx_t /= n; cy_t /= n;
+    let minX=Infinity, maxX=-Infinity, minY=Infinity, maxY=-Infinity;
+    for (const p of pts) {
+        if (p[0]<minX)minX=p[0]; if(p[0]>maxX)maxX=p[0];
+        if (p[1]<minY)minY=p[1]; if(p[1]>maxY)maxY=p[1];
+    }
+    const rw = (maxX-minX)/2, rh = (maxY-minY)/2;
+    if (rw < 3 || rh < 3) return;
+    const peak = [cx_t|0, cy_t|0];
+    const slx = 0.6, sly = -0.8;
+    for (let i = 0; i < n; i++) {
+        const v1 = pts[i], v2 = pts[(i+1)%n];
+        const mx = (v1[0]+v2[0])/2, my = (v1[1]+v2[1])/2;
+        let dx = mx-peak[0], dy = my-peak[1];
+        const dl = Math.sqrt(dx*dx+dy*dy);
+        if (dl < 0.5) continue;
+        dx/=dl; dy/=dl;
+        const facing = dx*slx + dy*sly;
+        const factor = 0.7 + 0.6*facing;
+        const fc = [Math.min(255,(fill[0]*factor)|0), Math.min(255,(fill[1]*factor)|0), Math.min(255,(fill[2]*factor)|0)];
+        ctx.fillStyle = rgbStr(fc);
+        ctx.beginPath();
+        ctx.moveTo(peak[0], peak[1]);
+        ctx.lineTo(v1[0], v1[1]);
+        ctx.lineTo(v2[0], v2[1]);
+        ctx.closePath();
+        ctx.fill();
+    }
+    const snow = [Math.min(255,(210*diffuse)|0), Math.min(255,(218*diffuse)|0), Math.min(255,(228*diffuse)|0)];
+    const capR = Math.max(2, (rw*0.15)|0);
+    ctx.fillStyle = rgbStr(snow);
+    ctx.beginPath();
+    ctx.arc(peak[0], peak[1], capR, 0, Math.PI*2);
+    ctx.fill();
+}
+
+function draw() {
+    ctx.fillStyle = '#000';
+    ctx.fillRect(0, 0, CANVAS_W, CANVAS_H);
+    const cx = CANVAS_W/2, cy = CANVAS_H/2;
+
+    // 1. Milky Way
+    ctx.fillStyle = 'rgb(46,46,69)';
+    for (const [x,y,z] of milkyWayStars) {
+        const [rx,ry,rz] = rotate(x,y,z,yaw,pitch);
+        const pos = project(rx,ry,rz);
+        if (pos) {
+            const [sx,sy] = pos;
+            if (sx >= 0 && sx < CANVAS_W && sy >= 0 && sy < CANVAS_H) {
+                ctx.fillRect(sx, sy, 1, 1);
+            }
+        }
+    }
+
+    // 2. Background stars
+    ctx.fillStyle = '#fff';
+    for (const [x,y,z,size] of bgStars) {
+        const [rx,ry,rz] = rotate(x,y,z,yaw,pitch);
+        const pos = project(rx,ry,rz);
+        if (pos) {
+            const [sx,sy] = pos;
+            if (sx >= 0 && sx < CANVAS_W && sy >= 0 && sy < CANVAS_H) {
+                if (size <= 1) {
+                    ctx.fillRect(sx, sy, 1, 1);
+                } else {
+                    ctx.beginPath();
+                    ctx.arc(sx, sy, size/2, 0, Math.PI*2);
+                    ctx.fill();
+                }
+            }
+        }
+    }
+
+    // 3. Planet tiles
+    const pr = PLANET_BASE_R * zoom;
+    const visible = [];
+    for (let i = 0; i < planetTiles.length; i++) {
+        const {normal, verts} = planetTiles[i];
+        const [rnx, rny, rnz] = rotate(normal[0], normal[1], normal[2], yaw, pitch);
+        if (rnz <= 0) continue;
+        const pts = [];
+        for (let j = 0; j < verts.length; j++) {
+            const [rvx, rvy] = rotate(verts[j][0], verts[j][1], verts[j][2], yaw, pitch);
+            const vertPr = pr * tileVertElev[i][j];
+            pts.push([(cx + rvx*vertPr)|0, (cy - rvy*vertPr)|0]);
+        }
+        visible.push({rnz, i, pts});
+    }
+    visible.sort((a,b) => a.rnz - b.rnz);
+
+    for (const {i, pts} of visible) {
+        const {fill, outline, diffuse} = tileColors[i];
+        // Fill polygon
+        ctx.fillStyle = rgbStr(fill);
+        ctx.beginPath();
+        ctx.moveTo(pts[0][0], pts[0][1]);
+        for (let j = 1; j < pts.length; j++) ctx.lineTo(pts[j][0], pts[j][1]);
+        ctx.closePath();
+        ctx.fill();
+
+        const renderStyle = TERRAINS[tileTerrain[i]].render;
+        if (renderStyle === 'mountain_peak') {
+            drawMountainPeaks(pts, fill, diffuse);
+        } else if (renderStyle === 'atoll_stripe') {
+            const d = diffuse;
+            const sc = [(FOREST_BASE[0]*d)|0, (FOREST_BASE[1]*d)|0, (FOREST_BASE[2]*d)|0];
+            ctx.strokeStyle = rgbStr(sc);
+            ctx.lineWidth = 4;
+            for (const [p1,p2] of clipStripeToPolygon(pts, 12)) {
+                ctx.beginPath();
+                ctx.moveTo(p1[0], p1[1]);
+                ctx.lineTo(p2[0], p2[1]);
+                ctx.stroke();
+            }
+        }
+        // Outline
+        ctx.strokeStyle = rgbStr(outline);
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(pts[0][0], pts[0][1]);
+        for (let j = 1; j < pts.length; j++) ctx.lineTo(pts[j][0], pts[j][1]);
+        ctx.closePath();
+        ctx.stroke();
+    }
+
+    // 4. Constellations
+    const pr2 = pr*pr;
+    function occluded(pos) {
+        if (!pos) return true;
+        const dx = pos[0]-cx, dy = pos[1]-cy;
+        return dx*dx + dy*dy < pr2;
+    }
+    function onScreen(pos) {
+        if (!pos) return false;
+        return pos[0] > -1000 && pos[0] < CANVAS_W+1000 && pos[1] > -1000 && pos[1] < CANVAS_H+1000;
+    }
+
+    for (const con of CONSTELLATIONS) {
+        const color = con.colorRgb;
+        const projected = {};
+        for (const name in con.stars) {
+            const [x,y,z] = con.stars[name];
+            const [rx,ry,rz] = rotate(x,y,z,yaw,pitch);
+            const p = project(rx,ry,rz);
+            projected[name] = (occluded(p) || !onScreen(p)) ? null : p;
+        }
+        ctx.strokeStyle = rgbStr(color);
+        ctx.lineWidth = 1;
+        for (const [a,b] of con.lines) {
+            const pa = projected[a], pb = projected[b];
+            if (pa && pb) {
+                ctx.beginPath();
+                ctx.moveTo(pa[0], pa[1]);
+                ctx.lineTo(pb[0], pb[1]);
+                ctx.stroke();
+            }
+        }
+        ctx.fillStyle = rgbStr(color);
+        for (const name in projected) {
+            const pos = projected[name];
+            if (pos && pos[0] >= 0 && pos[0] < CANVAS_W && pos[1] >= 0 && pos[1] < CANVAS_H) {
+                ctx.beginPath();
+                ctx.arc(pos[0], pos[1], 2, 0, Math.PI*2);
+                ctx.fill();
+            }
+        }
+        const [labelText, [lx,ly,lz]] = con.label;
+        const [rlx,rly,rlz] = rotate(lx,ly,lz,yaw,pitch);
+        const lpos = project(rlx,rly,rlz);
+        if (!occluded(lpos) && onScreen(lpos)) {
+            ctx.font = '12px Arial';
+            ctx.fillStyle = rgbStr(color);
+            const tw = ctx.measureText(labelText).width;
+            ctx.fillText(labelText, lpos[0]-tw/2, lpos[1]+12);
+        }
+    }
+
+    // 5. Polaris
+    {
+        const [rx,ry,rz] = rotate(POLARIS[0], POLARIS[1], POLARIS[2], yaw, pitch);
+        const pos = project(rx,ry,rz);
+        if (pos && !occluded(pos) && onScreen(pos)) {
+            const [sx,sy] = pos;
+            ctx.strokeStyle = 'rgb(170,170,255)';
+            ctx.lineWidth = 1;
+            ctx.beginPath(); ctx.arc(sx, sy, 3, 0, Math.PI*2); ctx.stroke();
+            ctx.fillStyle = '#fff';
+            ctx.beginPath(); ctx.arc(sx, sy, 3, 0, Math.PI*2); ctx.fill();
+            ctx.font = '12px Arial';
+            ctx.fillStyle = 'rgb(170,170,255)';
+            const txt = 'Polaris  *  North';
+            const tw = ctx.measureText(txt).width;
+            ctx.fillText(txt, sx-tw/2, sy-8);
+        }
+    }
+
+    // 6. Legend
+    const legendData = [
+        ['Big Dipper', [0x88,0xaa,0xff]],
+        ['Orion', [0xff,0xdd,0x88]],
+        ['Cassiopeia', [0xcc,0x99,0xff]],
+        ['Southern Cross', [0xaa,0xff,0xcc]],
+    ];
+    ctx.font = '13px Arial';
+    for (let i = 0; i < legendData.length; i++) {
+        ctx.fillStyle = rgbStr(legendData[i][1]);
+        ctx.fillText(legendData[i][0], 8, 18 + i*14);
+    }
+
+    ctx.font = '12px Arial';
+    ctx.fillStyle = 'rgb(68,68,102)';
+    const info = `scroll to zoom  |  ${planetTiles.length} tiles`;
+    const iw = ctx.measureText(info).width;
+    ctx.fillText(info, CANVAS_W - 8 - iw, CANVAS_H - 8);
+}
+
+// ── Earth model generation ──────────────────────────────────────────────────
+function pointInPoly(lat, lon, poly) {
+    let inside = false;
+    let j = poly.length - 1;
+    for (let i = 0; i < poly.length; i++) {
+        const [yi,xi] = poly[i];
+        const [yj,xj] = poly[j];
+        if (((yi > lat) !== (yj > lat)) && (lon < (xj-xi)*(lat-yi)/(yj-yi)+xi))
+            inside = !inside;
+        j = i;
+    }
+    return inside;
+}
+
+function near(lat, lon, tlat, tlon, radius) {
+    let dlat = lat-tlat, dlon = lon-tlon;
+    if (dlon > 180) dlon -= 360;
+    if (dlon < -180) dlon += 360;
+    return dlat*dlat + dlon*dlon < radius*radius;
+}
+
+const LON_OFFSET = 0;
+
+// Continent polygons
+const AFRICA = [[37,-10],[37,10],[35,12],[32,13],[31,32],[22,37],[12,44],[11,51],[2,41],[-2,41],[-12,44],[-26,35],[-35,20],[-35,17],[-30,30],[-34,27],[-34,18],[-18,12],[-6,12],[5,1],[5,-5],[4,-8],[7,-12],[15,-17],[22,-17],[28,-14],[32,-9],[36,-6]];
+const EUROPE = [[36,-10],[37,-6],[43,-9],[44,-2],[46,-2],[48,-5],[51,-5],[54,-6],[58,-5],[58,5],[54,10],[55,12],[58,12],[62,5],[65,14],[71,28],[70,40],[67,42],[62,40],[56,38],[50,40],[46,42],[47,37],[45,35],[42,28],[41,29],[40,26],[38,24],[35,25],[36,15],[38,13],[44,8],[44,7],[37,-2],[36,-5]];
+const ASIA_NORTH = [[70,40],[72,60],[73,80],[72,100],[70,130],[65,140],[60,150],[55,155],[60,163],[55,163],[50,143],[45,142],[40,132],[35,129],[34,127],[32,131],[28,122],[22,114],[22,108],[28,97],[32,95],[35,78],[30,68],[25,62],[28,57],[27,50],[22,40],[16,42],[12,44],[28,35],[31,32],[35,35],[38,44],[40,44],[42,45],[42,50],[45,52],[47,53],[50,55],[50,65],[47,68],[42,60],[38,58],[37,55],[40,50],[46,42],[50,40],[56,38],[62,40],[67,42],[70,40]];
+const ASIA_SOUTH = [[22,108],[10,106],[8,103],[1,104],[6,100],[12,100],[20,97],[28,97],[22,108]];
+const INDIA = [[35,68],[35,75],[33,82],[30,88],[22,88],[20,85],[15,80],[10,80],[8,77],[10,76],[15,74],[20,73],[23,70],[28,68],[35,68]];
+const NORTH_AMERICA = [[70,-165],[72,-155],[72,-130],[70,-120],[62,-140],[60,-140],[60,-135],[55,-130],[58,-136],[57,-133],[55,-132],[52,-128],[49,-125],[45,-124],[38,-122],[33,-118],[30,-114],[25,-110],[20,-105],[15,-92],[18,-88],[22,-87],[26,-82],[25,-80],[30,-84],[30,-81],[35,-76],[40,-74],[45,-67],[47,-64],[50,-57],[53,-56],[58,-62],[62,-75],[65,-80],[70,-85],[73,-95],[75,-100],[72,-120],[70,-140],[72,-160]];
+const CENTRAL_AMERICA = [[18,-93],[16,-90],[14,-87],[12,-85],[10,-83],[9,-81],[8,-79],[7,-77],[9,-76],[10,-78],[12,-81],[14,-84],[16,-87],[18,-90],[18,-93]];
+const SOUTH_AMERICA = [[12,-72],[10,-67],[7,-60],[5,-52],[0,-50],[-5,-35],[-10,-37],[-15,-39],[-23,-43],[-30,-50],[-35,-57],[-40,-62],[-45,-66],[-50,-70],[-53,-70],[-56,-68],[-55,-72],[-50,-75],[-45,-74],[-38,-73],[-30,-71],[-20,-70],[-15,-75],[-5,-80],[0,-78],[5,-77],[10,-75]];
+const AUSTRALIA = [[-12,130],[-12,136],[-15,141],[-18,146],[-24,152],[-28,153],[-33,152],[-38,148],[-39,146],[-37,140],[-35,137],[-35,134],[-32,133],[-32,127],[-27,114],[-22,114],[-15,124],[-12,130]];
+const GREENLAND = [[60,-45],[64,-52],[70,-55],[76,-60],[78,-68],[82,-52],[83,-35],[82,-22],[78,-18],[72,-22],[68,-26],[64,-40],[60,-45]];
+const CONTINENTS = [AFRICA, EUROPE, ASIA_NORTH, ASIA_SOUTH, INDIA, NORTH_AMERICA, CENTRAL_AMERICA, SOUTH_AMERICA, AUSTRALIA, GREENLAND];
+
+const JAPAN = [[45,142],[43,145],[40,140],[36,140],[34,135],[33,131],[35,132],[37,137],[39,140],[42,141],[45,142]];
+const UK_IRELAND = [[50,-6],[51,1],[53,0],[55,-2],[58,-3],[59,-5],[57,-6],[55,-7],[53,-10],[51,-10],[50,-6]];
+const SUMATRA = [[5,95],[3,99],[0,101],[-2,103],[-5,105],[-6,104],[-3,101],[0,99],[2,97],[5,95]];
+const JAVA = [[-6,105],[-7,108],[-7,112],[-8,114],[-8,112],[-8,108],[-7,106],[-6,105]];
+const BORNEO = [[7,117],[6,118],[4,118],[1,117],[-1,116],[-3,116],[-4,115],[-3,111],[-1,110],[1,110],[3,112],[5,115],[7,117]];
+const SULAWESI = [[1,121],[0,123],[-2,122],[-4,122],[-5,120],[-3,120],[-1,120],[1,121]];
+const PAPUA = [[-1,131],[-2,137],[-4,141],[-7,141],[-8,139],[-6,136],[-4,133],[-2,131],[-1,131]];
+const PHILIPPINES = [[18,120],[15,121],[10,124],[7,126],[8,124],[12,122],[14,120],[18,120]];
+const NEW_ZEALAND = [[-35,174],[-37,176],[-42,174],[-47,168],[-45,167],[-41,172],[-37,175],[-35,174]];
+const ICELAND = [[64,-24],[65,-18],[66,-14],[66,-18],[65,-24],[64,-24]];
+const MADAGASCAR = [[-12,49],[-16,50],[-20,44],[-25,47],[-23,44],[-18,43],[-14,48],[-12,49]];
+const ISLANDS = [JAPAN, UK_IRELAND, SUMATRA, JAVA, BORNEO, SULAWESI, PAPUA, PHILIPPINES, NEW_ZEALAND, ICELAND, MADAGASCAR];
+
+const POINT_ISLANDS = [
+    [20,-156,2.5,2],[7.5,80.5,2,2],[-22,166,2,2],[25,122,2.5,2],
+    [7,172,1.5,7],[-8,-171,1.5,7],[-18,-175,1.5,7],[-17,179,1.5,7],
+    [7,152,1.5,7],[13,145,1.5,7],[-15,-149,1.5,7],[2,-157,1.5,7],[1,173,1.5,7],
+];
+
+function inSahara(lat,lon) { return 16<lat&&lat<32 && -15<lon&&lon<35; }
+function inArabianDesert(lat,lon) { return 15<lat&&lat<30 && 38<lon&&lon<55; }
+function inGobi(lat,lon) { return 38<lat&&lat<48 && 90<lon&&lon<115; }
+function inHimalayas(lat,lon) { return 27<lat&&lat<36 && 72<lon&&lon<96; }
+function inRockies(lat,lon) {
+    if (!(32<lat&&lat<62)) return false;
+    const clon = -110 + (lat-45)*0.3;
+    return Math.abs(lon-clon) < 5;
+}
+function inAndes(lat,lon) {
+    if (!(-55<lat&&lat<10)) return false;
+    const clon = -70 + (lat+20)*0.15;
+    return Math.abs(lon-clon) < 4;
+}
+function inTransantarctic(lat,lon) { return lat < -78 && -40<lon&&lon<170 && Math.abs(lat-(-82)) < 4; }
+
+const MEDITERRANEAN = [[30,-5],[32,0],[33,5],[35,10],[36,15],[35,20],[35,25],[37,30],[36,36],[33,32],[31,30],[32,25],[33,18],[31,10],[32,5],[30,-5]];
+const GREAT_LAKES = [[48,-92],[48,-84],[46,-82],[44,-78],[42,-77],[41,-80],[42,-84],[43,-88],[45,-90],[48,-92]];
+const CASPIAN = [[47,50],[45,52],[42,53],[39,52],[37,50],[38,49],[41,49],[44,50],[47,50]];
+const BLACK_SEA = [[46,28],[46,34],[45,38],[43,40],[41,41],[41,37],[42,32],[43,29],[46,28]];
+const INLAND_SEAS = [MEDITERRANEAN, GREAT_LAKES, CASPIAN, BLACK_SEA];
+
+const PEAKS = [[63,-151,3.5],[43.3,42.4,2.5],[45.8,6.9,2.5],[-4,137,3],[-3,37.3,2.5]];
+
+function distToSegment(lat,lon,lat1,lon1,lat2,lon2) {
+    const dx=lat2-lat1, dy=lon2-lon1;
+    if (dx===0 && dy===0) return Math.sqrt((lat-lat1)**2+(lon-lon1)**2);
+    const t = Math.max(0, Math.min(1, ((lat-lat1)*dx+(lon-lon1)*dy)/(dx*dx+dy*dy)));
+    return Math.sqrt((lat-lat1-t*dx)**2 + (lon-lon1-t*dy)**2);
+}
+
+function nearAnyCoast(lat, lon, threshold=5) {
+    const all = CONTINENTS.concat(ISLANDS);
+    for (const poly of all) {
+        for (let i = 0; i < poly.length; i++) {
+            const [la1,lo1] = poly[i];
+            const [la2,lo2] = poly[(i+1)%poly.length];
+            if (distToSegment(lat,lon,la1,lo1,la2,lo2) < threshold) return true;
+        }
+    }
+    return false;
+}
+
+function earthTerrain(normal) {
+    const [nx,ny,nz] = normal;
+    const latRad = Math.asin(Math.max(-1, Math.min(1, ny)));
+    const lonRad = Math.atan2(nz, nx);
+    let lat = latRad * 180 / Math.PI;
+    let lon = -lonRad * 180 / Math.PI + LON_OFFSET;
+    if (lon > 180) lon -= 360;
+    if (lon < -180) lon += 360;
+
+    if (lat < -65) {
+        if (inTransantarctic(lat, lon)) return 6;
+        return 4;
+    }
+    if (lat > 80) return 4;
+    if (pointInPoly(lat, lon, GREENLAND)) return 4;
+    for (const [plat,plon,pr] of PEAKS) if (near(lat,lon,plat,plon,pr)) return 6;
+    if (inHimalayas(lat,lon)) return 6;
+    if (inRockies(lat,lon)) return 6;
+    if (inAndes(lat,lon)) return 6;
+
+    const onLand = CONTINENTS.some(c => pointInPoly(lat,lon,c));
+    let onIsland = false;
+    if (!onLand) onIsland = ISLANDS.some(isl => pointInPoly(lat,lon,isl));
+
+    if (onLand || onIsland) {
+        for (const sea of INLAND_SEAS) if (pointInPoly(lat,lon,sea)) return 1;
+        if (inHimalayas(lat,lon)) return 6;
+        if (inRockies(lat,lon)) return 6;
+        if (inAndes(lat,lon)) return 6;
+        if (inSahara(lat,lon)) return 5;
+        if (inArabianDesert(lat,lon)) return 5;
+        if (inGobi(lat,lon)) return 5;
+        if (lat > 65 || lat < -55) return 3;
+        return 2;
+    }
+
+    for (const [plat,plon,pradius,terrain] of POINT_ISLANDS) {
+        if (near(lat,lon,plat,plon,pradius)) return terrain;
+    }
+    if (nearAnyCoast(lat, lon, 3)) return 1;
+    return 0;
+}
+
+function generateEarth() {
+    for (let i = 0; i < planetTiles.length; i++) {
+        tileTerrain[i] = earthTerrain(planetTiles[i].normal);
+        tileColors[i] = computeTileColor(i);
+    }
+    recomputeVertexElevations();
+}
+
+// ── Mars model ──────────────────────────────────────────────────────────────
+function marsNear(lat, lon, tlat, tlon, radius) {
+    let dlat = lat-tlat, dlon = lon-tlon;
+    if (dlon > 180) dlon -= 360;
+    if (dlon < -180) dlon += 360;
+    return dlat*dlat + dlon*dlon < radius*radius;
+}
+
+const MARS_VOLCANOES = [
+    [18,-134,5],[11,-105,3.5],[1,-113,3],[-9,-121,3.5],[25,-147,3],[40,-110,4],
+];
+const VALLES_MARINERIS = [
+    [-5,-95],[-8,-85],[-10,-75],[-12,-65],[-14,-55],[-15,-48],[-14,-42],
+    [-16,-42],[-16,-50],[-15,-60],[-13,-70],[-11,-80],[-8,-90],[-5,-95],
+];
+const MARS_CRATERS = [[-42,70,12],[-50,-44,6],[13,87,6],[45,110,8]];
+
+function inArabiaTerra(lat,lon) { return 15<lat&&lat<40 && 0<lon&&lon<50; }
+function inAmazonis(lat,lon) { return 10<lat&&lat<40 && -170<lon&&lon<-140; }
+function dichotomyLat(lon) { return 15 + 5*Math.sin(lon*0.8*Math.PI/180); }
+
+function marsTerrain(normal) {
+    const [nx,ny,nz] = normal;
+    const latRad = Math.asin(Math.max(-1, Math.min(1, ny)));
+    const lonRad = Math.atan2(nz, nx);
+    let lat = latRad * 180 / Math.PI;
+    let lon = -lonRad * 180 / Math.PI;
+    if (lon > 180) lon -= 360;
+    if (lon < -180) lon += 360;
+
+    if (lat > 80) return 4;
+    if (lat < -75) return 4;
+    for (const [vlat,vlon,vrad] of MARS_VOLCANOES) if (marsNear(lat,lon,vlat,vlon,vrad)) return 2;
+    if (pointInPoly(lat, lon, VALLES_MARINERIS)) return 3;
+    for (const [clat,clon,crad] of MARS_CRATERS) if (marsNear(lat,lon,clat,clon,crad)) return 6;
+    if (inArabiaTerra(lat,lon)) return 5;
+    if (inAmazonis(lat,lon)) return 5;
+
+    const boundary = dichotomyLat(lon);
+    if (lat > boundary) {
+        if (Math.abs(lat-boundary) < 8) {
+            if (hash01(nx,ny,nz,42) < 0.15) return 7;
+        }
+        return 0;
+    } else {
+        if (hash01(nx,ny,nz,42) < 0.1) return 7;
+        return 1;
+    }
+}
+
+function generateMars() {
+    for (let i = 0; i < planetTiles.length; i++) {
+        tileTerrain[i] = marsTerrain(planetTiles[i].normal);
+        tileColors[i] = computeTileColor(i);
+    }
+    recomputeVertexElevations();
+}
+
+// ── generate random ─────────────────────────────────────────────────────────
+function generateRandomPlanet() {
+    noise.p1 = Math.random()*Math.PI*2 - Math.PI;
+    noise.p2 = Math.random()*Math.PI*2 - Math.PI;
+    noise.p3 = Math.random()*Math.PI*2 - Math.PI;
+    noise.seed = Math.random()*10000;
+    const fn = planetType === "martian" ? initialMarsTerrain : initialTerrain;
+    for (let i = 0; i < planetTiles.length; i++) {
+        tileTerrain[i] = fn(planetTiles[i].normal);
+        tileColors[i] = computeTileColor(i);
+    }
+    recomputeVertexElevations();
+}
+
+// ── pre-saved planet data (embedded) ────────────────────────────────────────
+let CLAUDE_EARTH_DATA = null;
+let CLAUDE_MARS_DATA = null;
+
+// Load embedded data from separate script or fetch
+async function fetchPlanetData() {
+    try {
+        const resp = await fetch('Claude_Earth.pl');
+        if (resp.ok) CLAUDE_EARTH_DATA = await resp.json();
+    } catch(e) {}
+    try {
+        const resp = await fetch('Claude_Mars.pl');
+        if (resp.ok) CLAUDE_MARS_DATA = await resp.json();
+    } catch(e) {}
+}
+
+function loadModelPlanet() {
+    const data = planetType === "martian" ? CLAUDE_MARS_DATA : CLAUDE_EARTH_DATA;
+    if (data && data.length === planetTiles.length) {
+        for (let i = 0; i < data.length; i++) {
+            tileTerrain[i] = data[i];
+            tileColors[i] = computeTileColor(i);
+        }
+        recomputeVertexElevations();
+        return;
+    }
+    // Fallback
+    if (planetType === "martian") generateMars();
+    else generateEarth();
+}
+
+// ── hit test ────────────────────────────────────────────────────────────────
+function hitTestTile(sx, sy) {
+    const cx = CANVAS_W/2, cy = CANVAS_H/2;
+    const pr = PLANET_BASE_R * zoom;
+    const ux = (sx-cx)/pr, uy = (cy-sy)/pr;
+    const r2 = ux*ux + uy*uy;
+    if (r2 > 1) return null;
+    const uz = Math.sqrt(1-r2);
+    const [mx1,my1,mz1] = rotate(ux, uy, uz, 0, -pitch);
+    const [mx,my,mz] = rotate(mx1, my1, mz1, -yaw, 0);
+    let bestI = null, bestDot = -2;
+    for (let i = 0; i < planetTiles.length; i++) {
+        const n = planetTiles[i].normal;
+        const dot = mx*n[0] + my*n[1] + mz*n[2];
+        if (dot > bestDot) { bestDot = dot; bestI = i; }
+    }
+    return bestI;
+}
+
+// ── save / load ─────────────────────────────────────────────────────────────
+function savePlanet() {
+    const blob = new Blob([JSON.stringify(tileTerrain)], {type:'application/json'});
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = planetType === "martian" ? "mars_planet.pl" : "earth_planet.pl";
+    a.click();
+    URL.revokeObjectURL(a.href);
+}
+
+function loadPlanet() {
+    document.getElementById('file-input').click();
+}
+
+document.getElementById('file-input').addEventListener('change', function(e) {
+    const file = e.target.files[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = function(ev) {
+        try {
+            const data = JSON.parse(ev.target.result);
+            if (data.length !== planetTiles.length) { alert('Wrong tile count for current planet type.'); return; }
+            for (let i = 0; i < data.length; i++) {
+                tileTerrain[i] = data[i];
+                tileColors[i] = computeTileColor(i);
+            }
+            recomputeVertexElevations();
+            needsRedraw = true;
+        } catch(err) { alert('Failed to load planet file.'); }
+    };
+    reader.readAsText(file);
+    e.target.value = '';
+});
+
+// ── UI: palette swatches ────────────────────────────────────────────────────
+const swatchesDiv = document.getElementById('swatches');
+
+function buildSwatches() {
+    swatchesDiv.innerHTML = '';
+    for (let i = 0; i < TERRAINS.length; i++) {
+        const t = TERRAINS[i];
+        const row = document.createElement('div');
+        row.className = 'swatch-row' + (i === selectedTerrain ? ' selected' : '');
+        const swatch = document.createElement('div');
+        swatch.className = 'swatch';
+        swatch.style.background = rgbStr(t.base);
+        const label = document.createElement('span');
+        label.className = 'swatch-label';
+        label.textContent = t.name;
+        row.appendChild(swatch);
+        row.appendChild(label);
+        row.addEventListener('click', () => {
+            selectedTerrain = i;
+            document.querySelectorAll('.swatch-row').forEach((r,j) => {
+                r.className = 'swatch-row' + (j === i ? ' selected' : '');
+            });
+        });
+        swatchesDiv.appendChild(row);
+    }
+}
+buildSwatches();
+
+// ── UI: dropdown ────────────────────────────────────────────────────────────
+const dropdownBtn = document.getElementById('dropdown-btn');
+const dropdownMenu = document.getElementById('dropdown-menu');
+
+function updateButtons() {
+    dropdownBtn.innerHTML = (planetType === "terran" ? "Terran" : "Martian") + " &#x25BC;";
+    document.getElementById('btn-model').textContent = planetType === "terran" ? "Model Earth" : "Model Mars";
+}
+
+const options = [["terran","Terran"],["martian","Martian"]];
+for (const [key, label] of options) {
+    const div = document.createElement('div');
+    div.textContent = label;
+    div.addEventListener('click', () => {
+        dropdownMenu.classList.remove('open');
+        if (key !== planetType) {
+            switchPlanetType(key);
+            needsRedraw = true;
+        }
+    });
+    dropdownMenu.appendChild(div);
+}
+
+dropdownBtn.addEventListener('click', () => {
+    dropdownMenu.classList.toggle('open');
+});
+
+document.addEventListener('click', (e) => {
+    if (!dropdownBtn.contains(e.target) && !dropdownMenu.contains(e.target)) {
+        dropdownMenu.classList.remove('open');
+    }
+});
+
+// ── UI: buttons ─────────────────────────────────────────────────────────────
+document.getElementById('btn-model').addEventListener('click', () => { loadModelPlanet(); needsRedraw = true; });
+document.getElementById('btn-random').addEventListener('click', () => { generateRandomPlanet(); needsRedraw = true; });
+document.getElementById('btn-save').addEventListener('click', savePlanet);
+document.getElementById('btn-load').addEventListener('click', loadPlanet);
+
+// ── interaction ─────────────────────────────────────────────────────────────
+let mouseDown = false, dragLast = [0,0], dragMoved = false;
+let lastInteract = performance.now();
+const IDLE_DELAY = 2000;
+const IDLE_SPIN_SPEED = 0.002;
+
+canvas.addEventListener('mousedown', e => {
+    if (e.button !== 0) return;
+    mouseDown = true;
+    dragLast = [e.offsetX, e.offsetY];
+    dragMoved = false;
+    canvas.classList.add('dragging');
+    lastInteract = performance.now();
+});
+
+canvas.addEventListener('mousemove', e => {
+    if (!mouseDown) return;
+    const dx = e.offsetX - dragLast[0], dy = e.offsetY - dragLast[1];
+    if (Math.abs(dx) > 2 || Math.abs(dy) > 2) dragMoved = true;
+    if (dragMoved) {
+        yaw += dx * 0.004;
+        pitch += dy * 0.004;
+        needsRedraw = true;
+    }
+    dragLast = [e.offsetX, e.offsetY];
+    lastInteract = performance.now();
+});
+
+window.addEventListener('mouseup', e => {
+    if (e.button !== 0) return;
+    if (!dragMoved && mouseDown) {
+        const rect = canvas.getBoundingClientRect();
+        const mx = e.clientX - rect.left, my = e.clientY - rect.top;
+        if (mx >= 0 && mx < CANVAS_W && my >= 0 && my < CANVAS_H) {
+            const ti = hitTestTile(mx, my);
+            if (ti !== null) {
+                tileTerrain[ti] = selectedTerrain;
+                tileColors[ti] = computeTileColor(ti);
+                recomputeVertexElevations();
+                needsRedraw = true;
+            }
+        }
+    }
+    mouseDown = false;
+    canvas.classList.remove('dragging');
+    lastInteract = performance.now();
+});
+
+canvas.addEventListener('wheel', e => {
+    e.preventDefault();
+    if (e.deltaY < 0) zoom = Math.min(zoom * 1.15, 10);
+    else zoom = Math.max(zoom / 1.15, 0.15);
+    needsRedraw = true;
+    lastInteract = performance.now();
+}, {passive: false});
+
+// Touch support for mobile
+let touchStartDist = null;
+let touchStartZoom = null;
+
+canvas.addEventListener('touchstart', e => {
+    e.preventDefault();
+    if (e.touches.length === 1) {
+        mouseDown = true;
+        dragLast = [e.touches[0].clientX - canvas.getBoundingClientRect().left,
+                    e.touches[0].clientY - canvas.getBoundingClientRect().top];
+        dragMoved = false;
+    } else if (e.touches.length === 2) {
+        const dx = e.touches[0].clientX - e.touches[1].clientX;
+        const dy = e.touches[0].clientY - e.touches[1].clientY;
+        touchStartDist = Math.sqrt(dx*dx + dy*dy);
+        touchStartZoom = zoom;
+    }
+    lastInteract = performance.now();
+}, {passive: false});
+
+canvas.addEventListener('touchmove', e => {
+    e.preventDefault();
+    if (e.touches.length === 1 && mouseDown) {
+        const rect = canvas.getBoundingClientRect();
+        const mx = e.touches[0].clientX - rect.left;
+        const my = e.touches[0].clientY - rect.top;
+        const dx = mx - dragLast[0], dy = my - dragLast[1];
+        if (Math.abs(dx) > 2 || Math.abs(dy) > 2) dragMoved = true;
+        if (dragMoved) {
+            yaw += dx * 0.004;
+            pitch += dy * 0.004;
+            needsRedraw = true;
+        }
+        dragLast = [mx, my];
+    } else if (e.touches.length === 2 && touchStartDist) {
+        const dx = e.touches[0].clientX - e.touches[1].clientX;
+        const dy = e.touches[0].clientY - e.touches[1].clientY;
+        const dist = Math.sqrt(dx*dx + dy*dy);
+        zoom = Math.max(0.15, Math.min(10, touchStartZoom * (dist / touchStartDist)));
+        needsRedraw = true;
+    }
+    lastInteract = performance.now();
+}, {passive: false});
+
+canvas.addEventListener('touchend', e => {
+    if (e.touches.length === 0) {
+        if (!dragMoved && mouseDown) {
+            const rect = canvas.getBoundingClientRect();
+            const mx = dragLast[0], my = dragLast[1];
+            if (mx >= 0 && mx < CANVAS_W && my >= 0 && my < CANVAS_H) {
+                const ti = hitTestTile(mx, my);
+                if (ti !== null) {
+                    tileTerrain[ti] = selectedTerrain;
+                    tileColors[ti] = computeTileColor(ti);
+                    recomputeVertexElevations();
+                    needsRedraw = true;
+                }
+            }
+        }
+        mouseDown = false;
+        touchStartDist = null;
+    }
+    lastInteract = performance.now();
+});
+
+// ── main loop ───────────────────────────────────────────────────────────────
+function loop() {
+    const now = performance.now();
+    if (!mouseDown && now - lastInteract > IDLE_DELAY) {
+        yaw += IDLE_SPIN_SPEED;
+        needsRedraw = true;
+    }
+    if (needsRedraw) {
+        draw();
+        needsRedraw = false;
+    }
+    requestAnimationFrame(loop);
+}
+
+// Start: fetch planet data then begin rendering
+fetchPlanetData().then(() => {
+    loadModelPlanet();
+    needsRedraw = true;
+    loop();
+});
+
+</script>
+</body>
+</html>
